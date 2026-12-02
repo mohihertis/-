@@ -1,0 +1,681 @@
+#!/usr/bin/env python3
+"""K230 表情引擎（状态/表现/字幕分离，非阻塞绘制）。"""
+
+import time
+
+SCREEN_WIDTH = 640
+SCREEN_HEIGHT = 480
+
+COLOR_BACKGROUND = (16, 24, 39)
+COLOR_SURFACE = (24, 34, 53)
+COLOR_PANEL = (30, 42, 64)
+COLOR_BORDER = (55, 70, 96)
+COLOR_TEXT = (238, 244, 255)
+COLOR_MUTED = (168, 181, 204)
+COLOR_BLUE = (111, 124, 255)
+COLOR_BLUE_LIGHT = (158, 117, 255)
+COLOR_GREEN = (85, 201, 136)
+COLOR_WHITE = (255, 255, 255)
+COLOR_ERROR = (255, 100, 110)
+
+SCREEN_CENTER_X = SCREEN_WIDTH // 2
+SCREEN_CENTER_Y = 190
+HEAD_RADIUS_OUTER = 96
+HEAD_RADIUS_INNER = 82
+
+SYSTEM_STATES = (
+    "offline",
+    "idle",
+    "listening",
+    "thinking",
+    "speaking",
+    "error",
+    "sleeping",
+)
+
+EXPRESSION_STATES = (
+    "neutral",
+    "curious",
+    "happy",
+    "focused",
+    "confused",
+    "sleepy",
+)
+
+ANIMATION_DURATIONS = {
+    "blink": 220,
+    "happy": 1400,
+    "confused": 1500,
+    "wake_up": 1700,
+    "error": 1800,
+}
+
+# 睡眠/唤醒过渡时长（毫秒）
+SLEEP_TRANSITION_MS = 2000
+WAKE_TRANSITION_MS = 1500
+
+SYSTEM_STATE_MAP = {
+    "waiting": "idle",
+    "idle": "idle",
+    "listening": "listening",
+    "thinking": "thinking",
+    "answering": "speaking",
+    "speaking": "speaking",
+    "error": "error",
+    "sleeping": "sleeping",
+}
+
+SYSTEM_STATE_FALLBACK = "idle"
+EXPRESSION_STATE_FALLBACK = "neutral"
+
+
+def text_units(character):
+    """近似宽度估计：ASCII 为 1，中文/全角按 2。"""
+    return 1 if ord(character) < 128 else 2
+
+
+def wrap_text(text, max_units, max_lines):
+    text = "" if text is None else str(text)
+    lines = []
+    current = ""
+    units = 0
+
+    for character in text:
+        if character == "\n":
+            lines.append(current)
+            current = ""
+            units = 0
+            if len(lines) >= max_lines:
+                break
+            continue
+
+        char_units = text_units(character)
+        if current and units + char_units > max_units:
+            lines.append(current)
+            current = character
+            units = char_units
+            if len(lines) >= max_lines:
+                break
+        else:
+            current += character
+            units += char_units
+
+    if len(lines) < max_lines and current:
+        lines.append(current)
+
+    # 末尾省略号判断：用单位数而非字符数更准确
+    if len(lines) >= max_lines:
+        consumed_units = sum(text_units(c) for line in lines for c in line)
+        total_units = sum(text_units(c) for c in text if c != "\n")
+        if consumed_units < total_units and lines[-1]:
+            # 为省略号腾位置
+            while lines[-1] and text_units(lines[-1][-1]) + 2 > max_units:
+                lines[-1] = lines[-1][:-1]
+            if lines[-1]:
+                lines[-1] = lines[-1][:-1] + "…"
+
+    return lines
+
+
+def _has_ticks_ms():
+    return hasattr(time, "ticks_ms")
+
+
+def _now_ms():
+    if _has_ticks_ms():
+        return int(time.ticks_ms())
+    return int(time.time() * 1000)
+
+
+def _ticks_diff(current_ms, start_ms):
+    if _has_ticks_ms():
+        return time.ticks_diff(current_ms, start_ms)
+    return current_ms - start_ms
+
+
+def normalize_system_state(value):
+    normalized = str(value or SYSTEM_STATE_FALLBACK).strip().lower()
+    if not normalized:
+        return SYSTEM_STATE_FALLBACK
+    preset = SYSTEM_STATE_MAP.get(normalized)
+    if preset:
+        return preset
+    if normalized in SYSTEM_STATES:
+        return normalized
+    return SYSTEM_STATE_FALLBACK
+
+
+def normalize_expression(value):
+    normalized = str(value or EXPRESSION_STATE_FALLBACK).strip().lower()
+    if not normalized:
+        return EXPRESSION_STATE_FALLBACK
+    if normalized in EXPRESSION_STATES:
+        return normalized
+    return EXPRESSION_STATE_FALLBACK
+
+
+def _ensure_int(value, default):
+    try:
+        parsed = int(value)
+    except Exception:
+        return default
+    if parsed < 0:
+        return default
+    return parsed
+
+
+class _TinyRandom:
+    """无需 random 模块的极简伪随机，避免兼容性差异。"""
+
+    def __init__(self, seed=None):
+        if seed is None:
+            seed = _now_ms()
+        seed = int(seed) & 0x7FFFFFFF
+        seed ^= (seed << 13) & 0xFFFFFFFF
+        seed ^= (seed >> 17)
+        seed ^= (seed << 5) & 0xFFFFFFFF
+        self.state = seed & 0x7FFFFFFF
+
+    def randint(self, min_inclusive, max_inclusive):
+        if max_inclusive < min_inclusive:
+            return min_inclusive
+        if max_inclusive == min_inclusive:
+            return min_inclusive
+        self.state = (1103515245 * self.state + 12345) & 0x7FFFFFFF
+        span = max_inclusive - min_inclusive + 1
+        return min_inclusive + (self.state % span)
+
+    def choice(self, items):
+        if not items:
+            return None
+        return items[self.randint(0, len(items) - 1)]
+
+
+class CompanionFace:
+    def __init__(self, screen_width=SCREEN_WIDTH, screen_height=SCREEN_HEIGHT):
+        self.screen_width = screen_width
+        self.screen_height = screen_height
+
+        self.system_state = "offline"
+        self.expression = "neutral"
+        self.subtitle = "未检测到 Mac 指令"
+
+        self._active_animation = None
+        self._dirty = True
+        self._animation_signature = ""
+
+        self._blink_until = 0
+        self._next_blink_at = 3000  # 初始延迟 3s，避免启动瞬间触发
+        self._saccade_until = 0
+        self._saccade_start = 0
+        self._saccade_from = 0
+        self._saccade_to = 0
+        self._sleep_factor = 0.0
+        self._wake_factor = 0.0
+        self._next_render_ms = 0
+        self._last_update_ms = 0
+
+        self._rng = _TinyRandom()
+
+    @property
+    def dirty(self):
+        return self._dirty
+
+    def set_system_state(self, state):
+        normalized = normalize_system_state(state)
+        if normalized == self.system_state:
+            return
+
+        previous = self.system_state
+        self.system_state = normalized
+
+        if previous == "sleeping" and normalized != "sleeping":
+            self.play_animation("wake_up")
+            if not self.subtitle:
+                self.subtitle = "已唤醒"
+            # 唤醒后重置为基础表情，避免睡前表情残留
+            if self.expression not in ("neutral", "happy"):
+                self.set_expression("neutral")
+
+        if normalized == "sleeping":
+            self._sleep_factor = 1.0
+            self._wake_factor = 0.0
+            self._blink_until = 0
+            self._next_blink_at = 0  # sleeping 状态下 blink 逻辑被跳过，此值不生效
+            self._saccade_until = 0
+            self._saccade_from = 0
+            self._saccade_to = 0
+            self._active_animation = None
+        elif previous == "sleeping":
+            self._wake_factor = 0.0
+            self._sleep_factor = 0.0
+            # 唤醒后重置眨眼计时，避免因 _next_blink_at=0 立即触发
+            self._next_blink_at = _now_ms() + 2000
+
+        if normalized == "error":
+            self.play_animation("error")
+            self.set_expression("confused")
+            if not self.subtitle:
+                self.subtitle = "系统异常，请稍后重试。"
+
+        self._touch("set_system_state:%s->%s" % (previous, normalized))
+
+    def set_expression(self, expression):
+        normalized = normalize_expression(expression)
+        if normalized == self.expression:
+            return
+        self.expression = normalized
+        self._touch("set_expression:%s" % normalized)
+
+    def set_subtitle(self, text):
+        subtitle = str(text or "").strip()
+        if subtitle == self.subtitle:
+            return
+        self.subtitle = subtitle
+        self._touch("set_subtitle")
+
+    def play_animation(self, name):
+        if not name:
+            if self._active_animation is not None:
+                self._active_animation = None
+                self._touch("animation_clear")
+            return
+
+        name = str(name or "").strip().lower()
+        if name not in ANIMATION_DURATIONS:
+            return
+
+        now = _now_ms()
+        if (
+            self._active_animation is not None
+            and self._active_animation.get("name") == name
+            and _ticks_diff(now, self._active_animation["started_at"]) < ANIMATION_DURATIONS[name] // 3
+        ):
+            return
+
+        self._active_animation = {
+            "name": name,
+            "started_at": now,
+            "duration_ms": ANIMATION_DURATIONS[name],
+        }
+        self._touch("animation:%s" % name)
+
+    def update(self, now_ms=None):
+        if now_ms is None:
+            now_ms = _now_ms()
+        now_ms = _ensure_int(now_ms, 0)
+
+        # 计算时间差（首次调用置 0，避免巨大跳变）
+        if self._last_update_ms <= 0:
+            delta_ms = 0
+        else:
+            delta_ms = _ticks_diff(now_ms, self._last_update_ms)
+            if delta_ms < 0:
+                delta_ms = 0
+        self._last_update_ms = now_ms
+
+        # 睡眠/唤醒衔接（基于真实时间）
+        if self.system_state == "sleeping":
+            if delta_ms > 0 and SLEEP_TRANSITION_MS > 0:
+                self._sleep_factor = min(1.0, self._sleep_factor + delta_ms / SLEEP_TRANSITION_MS)
+            if delta_ms > 0 and WAKE_TRANSITION_MS > 0:
+                self._wake_factor = max(0.0, self._wake_factor - delta_ms / WAKE_TRANSITION_MS)
+        else:
+            if self._sleep_factor > 0.0 and delta_ms > 0 and SLEEP_TRANSITION_MS > 0:
+                self._sleep_factor = max(0.0, self._sleep_factor - delta_ms / SLEEP_TRANSITION_MS * 2)
+            if self._wake_factor > 0.0 and self._active_animation is None and delta_ms > 0 and WAKE_TRANSITION_MS > 0:
+                self._wake_factor = max(0.0, self._wake_factor - delta_ms / WAKE_TRANSITION_MS)
+
+        # 动画到期清理
+        if self._active_animation is not None:
+            elapsed = _ticks_diff(now_ms, self._active_animation["started_at"])
+            duration = self._active_animation["duration_ms"]
+            # wake_up 动画期间驱动 _wake_factor 从 0 增长到 1
+            if self._active_animation["name"] == "wake_up" and duration > 0:
+                progress = min(1.0, max(0.0, elapsed / duration))
+                self._wake_factor = progress
+            if elapsed >= duration:
+                ended_name = self._active_animation["name"]
+                self._active_animation = None
+                if ended_name == "error" and self.system_state == "error":
+                    self.set_system_state("idle")
+                    self.set_expression("neutral")
+                if ended_name == "wake_up":
+                    self._wake_factor = 1.0
+                self._touch("animation_end:%s" % ended_name)
+
+        # 眨眼触发（时间间隔随机，非阻塞）
+        if self.system_state not in ("sleeping", "offline"):
+            if _ticks_diff(now_ms, self._next_blink_at) >= 0 and self._blink_until == 0:
+                min_ms = 2600
+                max_ms = 6400
+                if self.system_state in ("thinking", "speaking"):
+                    min_ms = 4700
+                    max_ms = 9200
+                if self.expression == "focused":
+                    min_ms = 6500
+                    max_ms = 11000
+                if self._active_animation and self._active_animation["name"] in ("error", "confused", "happy", "wake_up"):
+                    min_ms = 9999
+                    max_ms = 9999
+
+                self._blink_until = now_ms + 120
+                self._next_blink_at = now_ms + min_ms + self._rng.randint(0, max(1, max_ms - min_ms))
+                self._touch("blink_start")
+
+            if self._blink_until and _ticks_diff(now_ms, self._blink_until) >= 0:
+                self._blink_until = 0
+        else:
+            self._blink_until = 0
+
+        # 轻微注视偏移
+        if (
+            self.system_state not in ("sleeping", "error", "thinking", "speaking")
+            and _ticks_diff(now_ms, self._saccade_until) >= 0
+            and self.expression in ("curious", "neutral", "happy")
+            and self._active_animation is None
+        ):
+            if self._rng.randint(0, 100) < 12:
+                self._saccade_from = self._saccade_to if self._saccade_until else 0
+                self._saccade_to = self._rng.choice([-8, -6, 6, 8])
+                self._saccade_start = now_ms
+                self._saccade_until = now_ms + 700
+                self._touch("saccade_start")
+
+        if self._saccade_until and _ticks_diff(now_ms, self._saccade_until) >= 0:
+            self._saccade_until = 0
+
+        # 更新动态刷新周期
+        need_animation = (
+            self.system_state in ("thinking", "speaking")
+            or self._active_animation is not None
+            or self._blink_until > 0
+            or self._saccade_until > 0
+            or self._sleep_factor > 0.0
+        )
+        if need_animation:
+            period = 80
+            if self.system_state == "thinking":
+                period = 120
+            if self.system_state == "speaking":
+                period = 70
+            if self.system_state == "error":
+                period = 180
+            if self.system_state == "sleeping":
+                period = 600
+            if _ticks_diff(now_ms, self._next_render_ms) >= 0:
+                self._next_render_ms = now_ms + period
+                self._touch("tick")
+
+        # 标记静态面板刷新标识，避免重复 draw
+        signature = self._current_signature()
+        if signature != self._animation_signature:
+            self._animation_signature = signature
+            self._touch("signature")
+
+    def _current_signature(self):
+        return "|".join(
+            [
+                self.system_state,
+                self.expression,
+                self.subtitle,
+                str(self._active_animation["name"] if self._active_animation else ""),
+                str(self._blink_until),
+                str(self._saccade_until),
+                str(self._sleep_factor),
+                str(self._wake_factor),
+                str(self._next_render_ms // 80),
+            ]
+        )
+
+    def _touch(self, _reason):
+        self._dirty = True
+
+    def _mark_clean(self):
+        self._dirty = False
+
+    def render_if_needed(self, canvas, uart_ready=True):
+        if not self._dirty:
+            return False
+        self.render(canvas, uart_ready=uart_ready)
+        self._mark_clean()
+        return True
+
+    def render(self, canvas, uart_ready=True):
+        now = _now_ms()
+        params = self._compute_params(now)
+        self._draw_face(canvas, params)
+        self._draw_subtitle_panel(canvas)
+        self._draw_footer(canvas, uart_ready)
+
+    def _compute_params(self, now_ms):
+        is_error = self.system_state == "error"
+        is_sleeping = self.system_state == "sleeping"
+        is_thinking = self.system_state == "thinking"
+        is_speaking = self.system_state == "speaking"
+
+        if is_sleeping:
+            eye_base_open = 0.0 if self._sleep_factor > 0.75 else 0.28
+        elif self.expression == "sleepy":
+            eye_base_open = 0.46
+        elif self.expression == "focused":
+            eye_base_open = 0.92
+        elif self.expression == "happy":
+            eye_base_open = 0.98
+        elif self.expression == "confused":
+            eye_base_open = 0.84
+        else:
+            eye_base_open = 1.0
+
+        if is_error:
+            eye_base_open = 0.9
+
+        if self._sleep_factor > 0:
+            eye_base_open *= max(0.05, 1.0 - self._sleep_factor)
+
+        if self._active_animation and self._active_animation["name"] == "wake_up":
+            eye_base_open = max(eye_base_open, self._wake_factor)
+
+        # blink 动画：根据动画进度驱动眨眼（覆盖自动眨眼）
+        if self._active_animation and self._active_animation["name"] == "blink":
+            elapsed = _ticks_diff(now_ms, self._active_animation["started_at"])
+            duration = self._active_animation["duration_ms"]
+            if duration > 0:
+                progress = elapsed / duration
+                # 前 40% 闭眼，后 60% 睁眼（对称的钟形）
+                if progress < 0.5:
+                    blink_ratio = 1.0 - (progress / 0.5)
+                else:
+                    blink_ratio = (progress - 0.5) / 0.5
+                blink_ratio = min(1.0, max(0.0, blink_ratio))
+            else:
+                blink_ratio = 1.0
+        elif is_sleeping:
+            blink_ratio = 0.0 if self._sleep_factor > 0.65 else 0.2
+        elif self._blink_until and _ticks_diff(self._blink_until, now_ms) > 0:
+            remain = _ticks_diff(self._blink_until, now_ms)
+            if remain > 80:
+                # 闭眼阶段：remain 120→80，eye_open 从 1.0→0.0
+                blink_ratio = (remain - 80) / 40.0
+            elif remain < 60:
+                # 睁眼阶段：remain 60→0，eye_open 从 0.0→1.0
+                blink_ratio = (60 - remain) / 60.0
+            else:
+                # 中间 80→60ms：全闭
+                blink_ratio = 0.0
+            blink_ratio = min(1.0, max(0.0, blink_ratio))
+        else:
+            blink_ratio = 1.0
+
+        if self._active_animation and self._active_animation["name"] == "confused":
+            blink_ratio *= 0.94
+
+        mouth_open = 0.0
+        if is_speaking:
+            phase = (now_ms // 170) % 4
+            mouth_open = 0.18 + (phase % 2) * 0.18
+            if self._active_animation and self._active_animation["name"] == "happy":
+                mouth_open = min(1.0, mouth_open + 0.08)
+        elif is_thinking:
+            mouth_open = 0.10
+        elif self.expression == "happy":
+            mouth_open = 0.22
+        elif self.expression == "focused":
+            mouth_open = 0.06
+        elif is_sleeping:
+            mouth_open = 0.0
+
+        eye_offset = 0
+        if self._saccade_until and _ticks_diff(self._saccade_until, now_ms) > 0:
+            total = _ticks_diff(self._saccade_until, self._saccade_start)
+            if total <= 0:
+                eye_offset = self._saccade_to
+            else:
+                progress = _ticks_diff(now_ms, self._saccade_start) / float(total)
+                progress = min(1.0, max(0.0, progress))
+                if progress < 0.45:
+                    eye_offset = int(self._saccade_from + (self._saccade_to - self._saccade_from) * (progress / 0.45))
+                elif progress > 0.8:
+                    eye_offset = int(self._saccade_to * (1.0 - (progress - 0.8) / 0.2))
+                else:
+                    eye_offset = self._saccade_to
+
+        if self._active_animation and self._active_animation["name"] == "confused":
+            eye_offset += 6
+        if self.system_state == "idle" and self.expression == "curious":
+            eye_offset = max(-6, min(6, eye_offset + 2))
+        if self.expression == "sleepy":
+            eye_offset = int(eye_offset * 0.5)
+
+        return {
+            "is_error": is_error,
+            "is_sleeping": is_sleeping,
+            "is_thinking": is_thinking,
+            "is_speaking": is_speaking,
+            "eye_open": max(0.0, min(1.0, eye_base_open * blink_ratio)),
+            "mouth_open": max(0.0, min(1.0, mouth_open)),
+            "eye_offset": eye_offset,
+        }
+
+    def _draw_face(self, canvas, params):
+        center_x = SCREEN_CENTER_X
+        center_y = SCREEN_CENTER_Y
+
+        canvas.draw_rectangle(0, 0, self.screen_width, self.screen_height, color=COLOR_BACKGROUND, fill=True)
+        canvas.draw_rectangle(0, 0, self.screen_width, 56, color=COLOR_SURFACE, fill=True)
+        canvas.draw_string_advanced(24, 13, 28, "K230 AI", color=COLOR_TEXT)
+        canvas.draw_string_advanced(24, 20, 18, self._status_text(), color=COLOR_MUTED)
+
+        canvas.draw_circle(center_x, center_y, HEAD_RADIUS_OUTER, color=COLOR_BLUE, fill=True)
+        canvas.draw_circle(center_x, center_y, HEAD_RADIUS_INNER, color=COLOR_BLUE_LIGHT, fill=True)
+
+        eye_y = center_y - 18
+        eye_spacing = 36
+        eye_radius = 8
+        eye_x = params["eye_offset"]
+
+        left_x = center_x - eye_spacing + eye_x
+        right_x = center_x + eye_spacing + eye_x
+        eye_style = 2 if params["is_error"] else 1
+        self._draw_eye(canvas, left_x, eye_y, eye_radius, params["eye_open"], eye_style=eye_style)
+        self._draw_eye(canvas, right_x, eye_y, eye_radius, params["eye_open"], eye_style=eye_style)
+
+        if params["is_sleeping"]:
+            canvas.draw_string_advanced(300, 276, 24, "zzz", color=COLOR_MUTED)
+        elif params["is_error"]:
+            canvas.draw_string_advanced(560, 278, 16, "!", color=COLOR_ERROR)
+
+        if params["is_thinking"]:
+            self._draw_thinking(canvas, _now_ms())
+        if params["is_speaking"] or (self._active_animation and self._active_animation["name"] == "happy"):
+            self._draw_mouth(canvas, center_y + 32, params["mouth_open"], speaking=True)
+        else:
+            self._draw_mouth(canvas, center_y + 30, params["mouth_open"], speaking=False)
+
+    def _draw_eye(self, canvas, x, y, radius, open_ratio, eye_style=1):
+        if open_ratio <= 0.13:
+            canvas.draw_line(x - radius, y, x + radius, y, color=COLOR_WHITE, thickness=5)
+            return
+
+        scaled_radius = max(2, int(radius * (0.45 + 0.55 * open_ratio)))
+        if eye_style == 2:
+            canvas.draw_line(x - radius, y + 2, x + radius, y - 2, color=COLOR_WHITE, thickness=4)
+            canvas.draw_line(x - radius, y - 2, x + radius, y + 2, color=COLOR_WHITE, thickness=4)
+        else:
+            canvas.draw_circle(x, y, scaled_radius, color=COLOR_WHITE, fill=True)
+
+    def _draw_mouth(self, canvas, y, open_ratio, speaking=False):
+        left = 288
+        right = 350
+        center_x = 319
+        if speaking:
+            amp = int(9 * open_ratio)
+            canvas.draw_line(left, y + amp, center_x, y + amp + 2, color=COLOR_WHITE, thickness=4)
+            canvas.draw_line(center_x, y + amp + 2, right, y + amp, color=COLOR_WHITE, thickness=4)
+            return
+
+        if open_ratio > 0.16:
+            canvas.draw_line(left, y, center_x - 3, y, color=COLOR_WHITE, thickness=4)
+            canvas.draw_line(center_x - 3, y, right, y + 11, color=COLOR_WHITE, thickness=4)
+        else:
+            canvas.draw_line(left, y + 7, right, y + 7, color=COLOR_WHITE, thickness=4)
+
+    def _draw_thinking(self, canvas, now_ms):
+        base_x = 286
+        base_y = 278
+        index = (now_ms // 260) % 3
+        for offset in (0, 1, 2):
+            x = base_x + offset * 24
+            if index == offset:
+                canvas.draw_circle(x, base_y, 5, color=COLOR_WHITE, fill=True)
+            else:
+                canvas.draw_circle(x, base_y, 3, color=COLOR_MUTED, fill=True)
+
+    def _status_text(self):
+        if self.system_state == "thinking":
+            return "系统状态：正在思考"
+        if self.system_state == "speaking":
+            return "系统状态：回答中"
+        if self.system_state == "listening":
+            return "系统状态：监听中"
+        if self.system_state == "sleeping":
+            return "系统状态：休眠中"
+        if self.system_state == "error":
+            return "系统状态：异常"
+        return "系统状态：待机"
+
+    def _draw_subtitle_panel(self, canvas):
+        subtitle_lines = wrap_text(self.subtitle, 46, 3)
+
+        if self.system_state == "thinking":
+            title = "正在思考…"
+        elif self.system_state == "speaking":
+            title = "模型回答"
+        elif self.system_state == "sleeping":
+            title = "正在休眠"
+        elif self.system_state == "error":
+            title = "系统异常"
+        elif self.system_state == "listening":
+            title = "监听中"
+        else:
+            title = "等待用户"
+
+        canvas.draw_rectangle(24, 305, 592, 132, color=COLOR_PANEL, fill=True)
+        canvas.draw_rectangle(24, 305, 592, 132, color=COLOR_BORDER, thickness=2, fill=False)
+        canvas.draw_string_advanced(42, 319, 25, title, color=COLOR_TEXT)
+
+        if not subtitle_lines:
+            subtitle_lines = ["（无文字）"]
+        line_y = 356
+        for line in subtitle_lines:
+            canvas.draw_string_advanced(42, line_y, 22, line, color=COLOR_MUTED)
+            line_y += 30
+
+    def _draw_footer(self, canvas, uart_ready):
+        status = "UART4 115200｜"
+        if uart_ready:
+            status += "已连接"
+        else:
+            status += "未连接"
+        status += "｜CanMV IDE 临时运行"
+        canvas.draw_string_advanced(24, 451, 18, status, color=COLOR_MUTED)

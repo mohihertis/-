@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>K230 Agent Console</title>
+    <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+        <h1>K230 Agent Console</h1>
+        <div class="top-statuses" aria-label="连接状态">
+          <div class="top-status"><span>服务器</span><i id="serverDot" class="status-dot"></i><strong id="serverStatus">检查中</strong></div>
+          <div class="status-separator"></div>
+          <div class="top-status"><span>K230 串口</span><i id="serialDot" class="status-dot"></i><strong id="serialStatus">未检测</strong></div>
+        </div>
+      </header>
+
+      <section class="workspace">
+        <div class="conversation-column">
+          <section class="prompt-section">
+            <label for="promptInput">输入问题</label>
+            <div class="editor-shell">
+              <span class="line-number">1</span>
+              <textarea id="promptInput" rows="5" spellcheck="false">今天你可以帮我做什么？</textarea>
+            </div>
+            <div class="action-row">
+              <p id="actionHint">⌘ + Enter 快速发送</p>
+              <div class="action-buttons">
+                <button id="sendButton" class="primary-button" type="button">
+                  <span>发送并展示</span>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6" /></svg>
+                </button>
+                <button id="cancelTurnButton" class="secondary-button" type="button" disabled>取消任务</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="answer-section">
+            <div class="section-heading">
+              <h2>模型回答</h2>
+              <span id="elapsedTime"></span>
+            </div>
+            <div id="answerPanel" class="answer-panel" aria-live="polite">
+              <p class="answer-placeholder">发送问题后，服务器的真实回答会显示在这里，并同步到 K230 屏幕。</p>
+            </div>
+          </section>
+
+          <section class="turn-status-section">
+            <div class="section-heading"><h2>当前任务</h2></div>
+            <div class="status-grid">
+              <article class="status-card">
+                <h3>任务总览</h3>
+                <ul class="kv-list">
+                  <li><span>turn_id</span><strong id="turnId">未开始</strong></li>
+                  <li><span>状态</span><strong id="turnStatus">就绪</strong></li>
+                  <li><span>总耗时</span><strong id="turnElapsed">-</strong></li>
+                </ul>
+              </article>
+              <article class="status-card">
+                <h3>模型执行</h3>
+                <ul class="kv-list">
+                  <li><span>provider</span><strong id="modelProvider">未配置</strong></li>
+                  <li><span>model</span><strong id="modelNameBadge">未配置</strong></li>
+                  <li><span>状态</span><strong id="modelStatus">等待</strong></li>
+                  <li><span>耗时</span><strong id="modelTime">-</strong></li>
+                  <li><span>错误</span><strong id="modelError">-</strong></li>
+                </ul>
+              </article>
+              <article class="status-card">
+                <h3>K230 下发</h3>
+                <ul class="kv-list">
+                  <li><span>状态</span><strong id="deviceStatus">未请求</strong></li>
+                  <li><span>串口</span><strong id="devicePort">未设置</strong></li>
+                  <li><span>ACK</span><strong id="deviceAck">-</strong></li>
+                  <li><span>耗时</span><strong id="deviceTime">-</strong></li>
+                  <li><span>错误</span><strong id="deviceError">-</strong></li>
+                </ul>
+              </article>
+            </div>
+          </section>
+        </div>
+
+        <aside class="device-rail">
+          <h2>设备预览</h2>
+          <div class="device-screen" aria-label="K230 屏幕状态预览">
+            <div id="robotFace" class="robot-face idle" aria-label="K230 表情预览">
+              <!-- SVG 表情由 robot-face-svg.js 动态生成 -->
+              <div class="thinking-indicator" aria-hidden="true"><i></i><i></i><i></i></div>
+            </div>
+            <div class="preview-meta"><strong id="previewState">等待问题</strong><span>640 × 480</span></div>
+          </div>
+
+          <div class="config-form">
+            <label for="serverUrl">服务器地址</label>
+            <div class="input-with-action">
+              <input id="serverUrl" type="text" value="" />
+              <button id="healthButton" type="button" title="检查服务器健康状态">检查</button>
+            </div>
+
+            <label for="serverPresetSelect">快捷服务（可直接切换）</label>
+            <div class="input-with-action">
+              <select id="serverPresetSelect">
+                <option value="">加载中…</option>
+              </select>
+              <button id="editServerButton" type="button">编辑</button>
+            </div>
+
+            <label for="apiKeyInput">API Key（可选）</label>
+            <input
+              id="apiKeyInput"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="留空则回退到环境变量 K230_OPENAI_API_KEY"
+            />
+
+            <label for="modelNameInput">模型名</label>
+            <input
+              id="modelNameInput"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="留空则使用 URL 中 model 参数或默认模型"
+            />
+
+            <label for="modelPresetSelect">快捷模型（可直接切换）</label>
+            <div class="input-with-action">
+              <select id="modelPresetSelect">
+                <option value="">加载中…</option>
+              </select>
+              <button id="editModelsButton" type="button">编辑</button>
+            </div>
+
+            <label for="serialPort">串口</label>
+            <div class="input-with-action">
+              <select id="serialPort"><option value="">正在扫描…</option></select>
+              <button id="refreshPortsButton" type="button" title="重新扫描串口">刷新</button>
+            </div>
+
+            <label for="baudrate">波特率</label>
+            <div class="input-with-action">
+              <select id="baudrate">
+                <option value="115200">115200</option>
+                <option value="57600">57600</option>
+                <option value="38400">38400</option>
+                <option value="19200">19200</option>
+                <option value="9600">9600</option>
+              </select>
+              <button id="serialTestButton" type="button">测试</button>
+            </div>
+          </div>
+
+          <p id="connectionNote" class="connection-note">J2 保持连接 CanMV IDE；J3 连接第二根 Type-C 数据线用于 CH342 UART4。服务器地址支持 GPU2（gpu2://）与 OpenAI 兼容接口（openai://或 http(s)://）并切换，无需重启服务。</p>
+        </aside>
+      </section>
+
+      <section class="log-section">
+        <div class="section-heading"><h2>运行日志</h2><button id="clearLogButton" type="button">清空</button></div>
+        <ol id="activityLog" class="activity-log" aria-live="polite"></ol>
+      </section>
+    </main>
+
+    <script src="/robot-face-svg.js" defer></script>
+    <script src="/app.js" defer></script>
+  </body>
+</html>
